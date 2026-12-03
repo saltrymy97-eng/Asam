@@ -1,13 +1,7 @@
 # -*- coding: utf-8 -*-
 
 import html
-import json
-import os
-import sys
 import traceback
-import uuid
-
-from pathlib import Path
 
 from datetime import datetime
 
@@ -25,177 +19,7 @@ st.set_page_config(
 )
 
 # ============================================================
-# 2. بروتوكول الجاهزية Readiness Protocol
-# ============================================================
-
-# يجب أن تتطابق هذه القيم مع app_desktop.py وstreamlit_runner.py.
-READINESS_PROTOCOL_ID = "1111"
-READINESS_PROTOCOL_VERSION = 1
-READINESS_FILENAME = "readiness.json"
-
-
-def _readiness_log(message):
-    """Write readiness diagnostics to Streamlit stderr and startup.log."""
-    text = "[APP.PY READINESS] {}".format(message)
-    print(text, file=sys.stderr, flush=True)
-    try:
-        root = Path(os.getenv("LOCALAPPDATA") or Path.home())
-        logs_dir = root / "HokamaERP" / "logs"
-        logs_dir.mkdir(parents=True, exist_ok=True)
-        with (logs_dir / "startup.log").open("a", encoding="utf-8") as log:
-            log.write(datetime.now().astimezone().isoformat() + " | " + text + "\n")
-    except Exception:
-        pass
-
-
-def get_received_protocol_id():
-    """Return the protocol ID exactly as received from the runner environment."""
-    return os.environ.get("HOKAMA_PROTOCOL_ID", "MISSING")
-
-
-def get_received_protocol_version():
-    """Read the canonical environment representation of protocol version 1."""
-    raw_version = os.environ.get("HOKAMA_READINESS_PROTOCOL", "MISSING")
-    # Environment variables are text. Accept only the canonical representation;
-    # preserve unexpected values so that the launcher can diagnose mismatches.
-    if raw_version == "1":
-        return 1
-    return raw_version
-
-
-def get_readiness_file():
-    base = Path(os.getenv("LOCALAPPDATA") or Path.home())
-    run_dir = base / "HokamaERP" / "run"
-    run_dir.mkdir(parents=True, exist_ok=True)
-    return run_dir / READINESS_FILENAME
-
-
-def write_readiness_signal(status, error_msg=None):
-    """Atomically write the single, fixed readiness JSON record.
-
-    The protocol values actually received from streamlit_runner.py are written
-    unchanged (apart from the required text-to-int decoding of the canonical
-    environment value "1"). This lets the desktop launcher report mismatches.
-    """
-    if status not in ("ready", "error"):
-        _readiness_log("Rejected unsupported status={!r}".format(status))
-        return False
-
-    received_id = get_received_protocol_id()
-    received_version = get_received_protocol_version()
-    target_file = get_readiness_file()
-
-    # Streamlit reruns app.py after interactions. Do not rewrite an identical
-    # ready record for the same process on every rerun.
-    if status == "ready" and target_file.is_file():
-        try:
-            with target_file.open("r", encoding="utf-8") as file:
-                previous = json.load(file)
-            if (
-                isinstance(previous, dict)
-                and previous.get("protocol_id") == received_id
-                and previous.get("protocol_version") == received_version
-                and previous.get("status") == "ready"
-                and type(previous.get("pid")) is int
-                and previous.get("pid") == os.getpid()
-                and previous.get("source") == "app.py"
-                and previous.get("error") is None
-            ):
-                return True
-        except Exception:
-            # A malformed or stale record is replaced atomically below.
-            pass
-
-    temp_file = target_file.with_name(
-        "{}.{}.{}.tmp".format(target_file.stem, os.getpid(), uuid.uuid4().hex)
-    )
-
-    data = {
-        "protocol_id": received_id,
-        "protocol_version": received_version,
-        "status": status,
-        "pid": os.getpid(),
-        "source": "app.py",
-        "error": str(error_msg) if error_msg else None,
-    }
-
-    try:
-        _readiness_log(
-            "Writing signal | expected_id={!r} | received_id={!r} | "
-            "expected_version={!r} | received_version={!r} | "
-            "status={!r} | file={!r} | pid={}".format(
-                READINESS_PROTOCOL_ID,
-                received_id,
-                READINESS_PROTOCOL_VERSION,
-                received_version,
-                status,
-                str(target_file),
-                os.getpid(),
-            )
-        )
-
-        with temp_file.open("w", encoding="utf-8", newline="\n") as file:
-            json.dump(data, file, ensure_ascii=False, indent=2)
-            file.write("\n")
-            file.flush()
-            os.fsync(file.fileno())
-
-        os.replace(temp_file, target_file)
-        _readiness_log(
-            "Signal written successfully | protocol_id={!r} | status={!r} | pid={}".format(
-                received_id, status, os.getpid()
-            )
-        )
-        return True
-
-    except Exception:
-        error_text = traceback.format_exc()
-        _readiness_log(
-            "FAILED to write readiness file {!r}:\n{}".format(
-                str(target_file), error_text
-            )
-        )
-        try:
-            if temp_file.exists():
-                temp_file.unlink()
-        except Exception:
-            pass
-        return False
-
-
-# Validate the environment at the beginning of the app run. If it is wrong,
-# write an error record containing the received values for immediate diagnosis.
-_received_protocol_id = get_received_protocol_id()
-_received_protocol_version = get_received_protocol_version()
-
-if (
-    _received_protocol_id != READINESS_PROTOCOL_ID
-    or _received_protocol_version != READINESS_PROTOCOL_VERSION
-):
-    _protocol_error = (
-        "عدم تطابق بروتوكول التشغيل. "
-        "المتوقع ID={!r}, VERSION={!r}; "
-        "المستلم ID={!r}, VERSION={!r}."
-    ).format(
-        READINESS_PROTOCOL_ID,
-        READINESS_PROTOCOL_VERSION,
-        _received_protocol_id,
-        _received_protocol_version,
-    )
-    _readiness_log(_protocol_error)
-    write_readiness_signal("error", _protocol_error)
-    st.error(_protocol_error)
-    st.stop()
-else:
-    if not get_readiness_file().exists():
-        _readiness_log(
-            "Protocol received correctly | protocol_id={!r} | version={!r}".format(
-                _received_protocol_id, _received_protocol_version
-            )
-        )
-
-# ============================================================
-# 3. عرض أخطاء بدء التشغيل
+# 2. عرض أخطاء بدء التشغيل
 # ============================================================
 
 def show_startup_error(title, error):
@@ -216,14 +40,13 @@ def show_startup_error(title, error):
 
 
 # ============================================================
-# 4. استيراد قاعدة البيانات
+# 3. استيراد قاعدة البيانات
 # ============================================================
 
 try:
     import database
 except Exception:
     database_error = traceback.format_exc()
-    write_readiness_signal("error", database_error)
     show_startup_error(
         "فشل استيراد أو تهيئة قاعدة البيانات.",
         database_error,
@@ -231,7 +54,7 @@ except Exception:
     st.stop()
 
 # ============================================================
-# 5. التهيئة الأساسية
+# 4. التهيئة الأساسية
 # ============================================================
 
 @st.cache_resource(show_spinner=False)
@@ -251,14 +74,13 @@ def perform_initial_setup():
 
 
 # ============================================================
-# 6. تنفيذ التهيئة
+# 5. تنفيذ التهيئة
 # ============================================================
 
 with st.spinner("جاري تجهيز قاعدة البيانات وخدمات النظام..."):
     setup_success, setup_error = perform_initial_setup()
 
 if not setup_success:
-    write_readiness_signal("error", setup_error)
     show_startup_error(
         "فشلت تهيئة خدمات النظام.",
         setup_error,
@@ -266,7 +88,7 @@ if not setup_success:
     st.stop()
 
 # ============================================================
-# 7. استيراد جميع وحدات النظام
+# 6. استيراد جميع وحدات النظام
 # ============================================================
 
 try:
@@ -308,7 +130,6 @@ try:
 
 except Exception:
     import_error = traceback.format_exc()
-    write_readiness_signal("error", import_error)
     show_startup_error(
         "فشل استيراد إحدى وحدات النظام. تحقق من ملفات مجلد ui.",
         import_error,
@@ -316,17 +137,7 @@ except Exception:
     st.stop()
 
 # ============================================================
-# 8. إعلان جاهزية التهيئة والاستيرادات
-# ============================================================
-
-if not write_readiness_signal("ready"):
-    readiness_error = "تعذرت كتابة إشارة الجاهزية readiness.json. راجع startup.log."
-    _readiness_log(readiness_error)
-    st.error(readiness_error)
-    st.stop()
-
-# ============================================================
-# 9. أدوات مساعدة
+# 7. أدوات مساعدة
 # ============================================================
 
 def safe_html(value, default=""):
@@ -336,7 +147,7 @@ def safe_html(value, default=""):
 
 
 # ============================================================
-# 10. التصميم العام
+# 8. التصميم العام
 # ============================================================
 
 st.markdown(
@@ -346,7 +157,7 @@ st.markdown(
 )
 
 # ============================================================
-# 11. تهيئة الجلسة
+# 9. تهيئة الجلسة
 # ============================================================
 
 if "logged_in" not in st.session_state:
@@ -359,7 +170,7 @@ if "run_seed" not in st.session_state:
     st.session_state.run_seed = False
 
 # ============================================================
-# 12. أدوات الصلاحيات والتنقل
+# 10. أدوات الصلاحيات والتنقل
 # ============================================================
 
 def nav_button(label, page, key, icon, module=None):
@@ -379,7 +190,7 @@ def nav_button(label, page, key, icon, module=None):
 
 
 # ============================================================
-# 13. شاشة تسجيل الدخول
+# 11. شاشة تسجيل الدخول
 # ============================================================
 
 if not st.session_state.logged_in:
@@ -409,7 +220,7 @@ else:
         return module in allowed_modules if allowed_modules else False
 
     # ========================================================
-    # 14. القائمة الجانبية
+    # 12. القائمة الجانبية
     # ========================================================
 
     with st.sidebar:
@@ -524,7 +335,7 @@ else:
                 st.code(traceback.format_exc(), language="python")
 
     # ========================================================
-    # 15. تنفيذ الحقن التجريبي
+    # 13. تنفيذ الحقن التجريبي
     # ========================================================
 
     if st.session_state.get("run_seed", False):
@@ -574,7 +385,7 @@ else:
         st.stop()
 
     # ========================================================
-    # 16. توجيه الصفحات
+    # 14. توجيه الصفحات
     # ========================================================
 
     page = st.session_state.current_page
@@ -599,7 +410,7 @@ else:
             )
 
     # ========================================================
-    # 17. الصفحات
+    # 15. الصفحات
     # ========================================================
 
     try:
